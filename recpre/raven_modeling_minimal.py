@@ -146,8 +146,15 @@ class RMSNorm(torch.nn.Module):
 
 
 class HuginnDynamicCache(DynamicCache):
-    def __init__(self, lookup_strategy: str = "full") -> None:
+    def __init__(
+        self,
+        lookup_strategy: str = "full",
+        n_layers_in_prelude: int = 2,
+        n_layers_in_recurrent_block: int = 4,
+    ) -> None:
         super().__init__()
+        self.n_layers_in_prelude = n_layers_in_prelude
+        self.n_layers_in_recurrent_block = n_layers_in_recurrent_block
         self._seen_tokens = 0
         self.key_cache: dict[int, dict[int, torch.Tensor]] = {}
         self.value_cache: dict[int, dict[int, torch.Tensor]] = {}
@@ -206,12 +213,13 @@ class HuginnDynamicCache(DynamicCache):
             if lookup_strategy.startswith("latest-m4"):
                 latest_keys = []
                 latest_values = []
+                first, period = self.n_layers_in_prelude, self.n_layers_in_recurrent_block
                 for token_pos in range(self._seen_tokens):
-                    # For steps >= 2, use modulo 4, this hard-codes the huginn block structure for now
-                    if step_idx >= 2:
+                    # Past the prelude, reuse the token's latest entry of the same layer in the recurrent block
+                    if step_idx >= first:
                         # Find valid steps for this token position
                         valid_steps = [s for s in range(step_idx + 1) if token_pos in self.key_cache[s]]
-                        max_step = max([s for s in valid_steps if s >= 2 and s % 4 == step_idx % 4])
+                        max_step = max([s for s in valid_steps if s >= first and (step_idx - s) % period == 0])
                     else:
                         max_step = step_idx if token_pos in self.key_cache[step_idx] else 0
                     latest_keys.append(self.key_cache[max_step][token_pos])
@@ -950,7 +958,7 @@ class RavenForCausalLM(RavenPreTrainedModel, GenerationMixin):
         assert input_ids.shape[0] == 1
 
         if past_key_values is None:
-            past_key_values = HuginnDynamicCache()
+            past_key_values = self._new_dynamic_cache("latest-m4")
         attention_mask = None
         output = torch.empty(
             (input_ids.shape[0], 0, self.config.vocab_size), device=input_ids.device, dtype=torch.float
@@ -1063,6 +1071,11 @@ class RavenForCausalLM(RavenPreTrainedModel, GenerationMixin):
 
     """ ------------------------------------------Generation Utilities from here---------------------------------- """
 
+    def _new_dynamic_cache(self, lookup_strategy: str) -> HuginnDynamicCache:
+        return HuginnDynamicCache(
+            lookup_strategy, self.config.n_layers_in_prelude, self.config.n_layers_in_recurrent_block
+        )
+
     def prepare_inputs_for_generation(
         self,
         input_ids: torch.Tensor,
@@ -1092,7 +1105,7 @@ class RavenForCausalLM(RavenPreTrainedModel, GenerationMixin):
                         lookup_strategy=cache_lookup_strategy,
                     )
                 else:
-                    past_key_values = HuginnDynamicCache(lookup_strategy=cache_lookup_strategy)
+                    past_key_values = self._new_dynamic_cache(cache_lookup_strategy)
             model_inputs["past_key_values"] = past_key_values if kwargs["use_cache"] else None
             input_ids = input_ids[:, cache_position]  # type: ignore
 
@@ -1146,7 +1159,7 @@ class RavenForCausalLM(RavenPreTrainedModel, GenerationMixin):
             max_new_tokens = max_length - input_ids.shape[1]
 
         if "cache_implementation" not in model_kwargs or model_kwargs["cache_implementation"] == "dynamic":
-            model_kwargs["past_key_values"] = HuginnDynamicCache(lookup_strategy=cache_lookup_strategy)
+            model_kwargs["past_key_values"] = self._new_dynamic_cache(cache_lookup_strategy)
         else:
             model_kwargs["past_key_values"] = HuginnStaticCache(
                 max_length=max_length,
@@ -1559,7 +1572,7 @@ class RavenForCausalLM(RavenPreTrainedModel, GenerationMixin):
         criterion="none",  # adaptive compute is off by default, turn on by choosing an exit criterion
         exit_threshold: Union[str, float, int] = "auto",
         init_scale: float = 1.0,
-        cache_lookup_strategy: str = "full",
+        cache_lookup_strategy: Optional[str] = None,
         do_not_exit_in_prefill: bool = False,
         min_steps: int = 0,
         check_criterion_every_n_steps=1,
@@ -1576,6 +1589,10 @@ class RavenForCausalLM(RavenPreTrainedModel, GenerationMixin):
               if there was only one (short compute) sequence in the batch, will be picked up by later compute steps,
               making early exits look better than they are.
         """
+        if cache_lookup_strategy is None:
+            # "full" drops tokens that exited early from the dynamic cache; the static cache only works with "full"
+            dynamic = model_kwargs.get("cache_implementation", "dynamic") == "dynamic"
+            cache_lookup_strategy = "latest-m4" if dynamic else "full"
         model_kwargs, generation_config, max_new_tokens = self._prep_generate_args(
             input_ids, generation_config, cache_lookup_strategy, model_kwargs
         )
@@ -2251,7 +2268,8 @@ class CosineExitEvaluator(PerIterationExitEvaluator):
         self.prev_latents = initial_latents.clone().detach()
 
     def check(self, model: "RavenForCausalLM", latents: torch.Tensor, aux_inputs: dict) -> Exit:
-        cosine_sim = (latents * self.prev_latents).sum(dim=-1) / latents.norm(dim=-1) / self.prev_latents.norm(dim=-1)
+        # in bf16 the result is rounded to steps of 2**-8 just below 1, far coarser than the default threshold
+        cosine_sim = F.cosine_similarity(latents.float(), self.prev_latents.float(), dim=-1)
         if self.reduce:
             cosine_sim = cosine_sim.mean(dim=1)
         exit_values = 1 - cosine_sim
