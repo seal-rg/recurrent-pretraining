@@ -219,15 +219,18 @@ def linear_xent_fwd_prep_bwd_kernel_matmul_t(
 
     zero_lse_constant: tl.constexpr = tl.log(1 / tl.cdiv(V, V_BLOCK_SIZE))  # type: ignore
     lse = tl.where(y != ignore_index, m + tl.log(s), zero_lse_constant)
+    # Spread lse over all V // 128 columns that this block covers. Columns left untouched would keep the zeros that
+    # autotune resets lse_ptr to, and each of them would add exp(0) to the logsumexp over the columns.
+    lse_cols: tl.constexpr = V_BLOCK_SIZE // 128
     lse_row_ptr = tl.make_block_ptr(
         base=lse_ptr,
         shape=(N_group, V // 128),  # fixed to largest number of possible V blocks
         strides=(stride_lse_N, stride_lse_B),
-        offsets=(idx_N * N_BLOCK_SIZE, idx_V_group),
-        block_shape=(N_BLOCK_SIZE, 1),
+        offsets=(idx_N * N_BLOCK_SIZE, idx_V_group * lse_cols),
+        block_shape=(N_BLOCK_SIZE, lse_cols),
         order=(1, 0),
     )
-    tl.store(lse_row_ptr, lse[:, None])
+    tl.store(lse_row_ptr, tl.broadcast_to((lse - tl.log(1.0 * lse_cols))[:, None], (N_BLOCK_SIZE, lse_cols)))
 
     loss_val_ptr = losses_ptr + idx_N * stride_loss_Nb + idx_V_group * stride_loss_B
     # loss += tl.sum(lse) / N # defered until all blocks are done
@@ -914,9 +917,10 @@ class LinearXentImplementation(torch.autograd.Function):
             H_A, V = At.shape
             assert H_A == H
             assert y.shape == (N,)
-            N_group = min(N, N_chunk_size)
-
             assert N % 512 == 0
+            # The kernels always process N_group rows per chunk, in blocks of up to 128 rows. A chunk that does not fit both
+            # would run past the end of x, y and x_grad, so use the largest one within the memory budget that does.
+            N_group = max(n for n in range(128, max(min(N, N_chunk_size), 128) + 1, 128) if N % n == 0)
             assert V % 4096 == 0
             assert H % 256 == 0
             with torch.no_grad():
@@ -932,11 +936,8 @@ class LinearXentImplementation(torch.autograd.Function):
                 logit_norm_local = torch.zeros(N_group, V // 128, dtype=torch.float32, device=x.device)
                 logit_max_local = torch.ones(N_group, V // 128, dtype=torch.float32, device=x.device)
 
-                reduction = (y != ignore_index).sum()
-                # if reduction == 0: # cannot fake-tensor this condition :(
-                #     ctx.mark_non_differentiable(y)
-                #     ctx.save_for_backward(x_grad, At_grad.to(At.dtype))
-                #     return losses.sum()
+                # clamp so that a batch without any valid label gives zero loss and gradients instead of 0 / 0
+                reduction = (y != ignore_index).sum().clamp(min=1)
 
                 fwd_grid = lambda meta: (
                     triton.cdiv(N_group, meta["N_BLOCK_SIZE"]),
